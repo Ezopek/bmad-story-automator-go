@@ -36,7 +36,7 @@ npx bmad-story-automator-go /absolute/path/to/your-bmad-project
 - If you're low on usage, the automator runs quite consistently using sonnet, though recently Claude Code has increased usage so much I simply use Opus for the automator as well.
 - Do not expect this to create bug-free code. The project always has issues after running this, but it does make progress much more easier. After running a full session spanning multiple epics, simply try running the project yourself and do an interactive session addressing issues if they exist. Additionaly, create a file full of feedback, feed it to `create-epics-and-stories` and then run the automator again if you're not bothered to do the interactive mode either.
 - Recommend to skip tests for the first epic(IF you ignored my first point and decide to automate epic 1 as well). 
-- You can be VERY specific during agent customisation and Claude will generate the agents file for you pretty much consistenly. If you want to change things mid-automation, update the agents orchestration file in `_bmad-output/story-automator/agents/`. This will work mid-automation so simply edit and save. The file should be intuitive enough, just don't break the agent structure and don't try to use anything other than claude / codex / false.
+- You can be VERY specific during agent customisation and Claude will generate the agents file for you pretty much consistenly. If you want to change things mid-automation, update the agents orchestration file in `_bmad-output/story-automator/agents/`. This will work mid-automation so simply edit and save. The file should be intuitive enough. Supported built-in agent values are `claude`, `codex`, `gemini`, and `false`; additional non-Codex agents can be wired with `STORY_AUTOMATOR_AGENT_<NAME>_COMMAND`.
 - If you want to start a claude session in the same directory as one that has the story-automator running, run with `export STORY_AUTOMATOR_CHILD=true` to ignore the stop-hook.
 - Complexity estimates are shite. But there's no silver bullet for this imo since it's just a script reading through the ACs and looking for keywords. Open to suggestions on how to make it better.
 <details>
@@ -58,14 +58,15 @@ This repo packages the installable workflow payload plus the Go program source f
 This bundle supports:
 - Claude
 - Codex
+- Gemini CLI for non-Codex child runs
+- custom non-Codex agent commands via environment variables
 - current BMAD layout: `_bmad/bmm/4-implementation/...`
 - legacy BMAD layout: `_bmad/bmm/workflows/4-implementation/...`
 
-This bundle does not support:
-- other agent CLIs
-
 Important:
-- retrospective child runs are Claude-only even if the main orchestration uses Codex elsewhere
+- unknown agent names now fail fast instead of silently falling back to Claude
+- Codex keeps its separate prompt-based execution path
+- non-Codex agents receive the BMAD slash command as a prompt argument
 
 ## How It Works
 
@@ -232,6 +233,31 @@ After install:
 ### Codex
 
 Do not run the orchestrator using Codex. I have never tried it because Codex does not support hooks which is vital for continuation.
+
+
+### Agent CLI selection
+
+`tmux-wrapper build-cmd` supports these built-in agents:
+
+- `claude` → `claude --dangerously-skip-permissions`
+- `codex` → `codex exec --full-auto ...` prompt flow
+- `gemini` → `gemini -p`
+
+Unknown agent names fail fast by default so a typo or unsupported agent does not
+accidentally run under Claude. To add a local non-Codex agent without changing
+source, set:
+
+```bash
+export STORY_AUTOMATOR_AGENT_MY_AGENT_COMMAND='my-agent --prompt'
+export STORY_AUTOMATOR_AGENT_MY_AGENT_PROCESS='my-agent' # optional override; defaults to agent name
+```
+
+The legacy `AI_COMMAND_<NAME>` override is also accepted for command selection.
+For example, to customize Gemini invocation:
+
+```bash
+export STORY_AUTOMATOR_AGENT_GEMINI_COMMAND='gemini -p'
+```
 
 ## How To Verify A Target Install
 

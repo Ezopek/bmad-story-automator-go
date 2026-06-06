@@ -124,7 +124,12 @@ func cmdTmuxWrapper(args []string) int {
 		fmt.Println(getAgentType())
 		return 0
 	case "agent-cli":
-		fmt.Println(getAgentCLI(getAgentType()))
+		aiCLI, err := getAgentCLI(getAgentType())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			return 1
+		}
+		fmt.Println(aiCLI)
 		return 0
 	case "skill-prefix":
 		fmt.Println(getSkillPrefix(getAgentType()))
@@ -255,6 +260,11 @@ func tmuxWrapperBuildCmd(args []string) int {
 	}
 
 	if step == "retro" && agent != "codex" {
+		aiCLI, err := getAgentCLI(agent)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			return 1
+		}
 		epicNumber := storyID
 		retroPrompt := "/bmad-bmm-retrospective " + epicNumber + "\n\n" +
 			"Run the retrospective in #YOLO mode.\n" +
@@ -287,7 +297,7 @@ func tmuxWrapperBuildCmd(args []string) int {
 
 		retroPrompt = strings.ReplaceAll(retroPrompt, "\"", "\\\"")
 		retroPrompt = strings.ReplaceAll(retroPrompt, "\n", " ")
-		fmt.Printf("unset CLAUDECODE && claude --dangerously-skip-permissions \"%s\"\n", retroPrompt)
+		fmt.Printf("unset CLAUDECODE && %s \"%s\"\n", aiCLI, retroPrompt)
 		return 0
 	}
 
@@ -318,7 +328,11 @@ func tmuxWrapperBuildCmd(args []string) int {
 	}
 
 	if agent != "codex" {
-		aiCLI := getAgentCLI(agent)
+		aiCLI, err := getAgentCLI(agent)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			return 1
+		}
 		workflowCmd := ""
 		switch step {
 		case "create":
@@ -455,27 +469,18 @@ func heartbeatCheck(session, agentType string) (string, float64, string, string)
 
 	if agentType == "auto" {
 		envAgent, _ := tmuxShowEnvironment(session, "AI_AGENT")
-		if envAgent == "codex" {
-			agentType = "codex"
-		} else if envAgent == "claude" {
-			agentType = "claude"
+		if envAgent != "" {
+			agentType = normalizeAgentName(envAgent)
 		} else {
 			procTree, _ := runCmd("pstree", "-p", panePID)
 			if procTree == "" {
 				procTree, _ = runCmd("ps", "-o", "comm=", "--ppid", panePID)
 			}
-			if strings.Contains(strings.ToLower(procTree), "codex") {
-				agentType = "codex"
-			} else {
-				agentType = "claude"
-			}
+			agentType = detectAgentFromProcessTree(procTree)
 		}
 	}
 
-	pattern := "claude"
-	if agentType == "codex" {
-		pattern = "codex"
-	}
+	pattern := agentProcessPattern(agentType)
 
 	agentPID := findAgentPID(panePID, pattern, 0)
 
@@ -827,7 +832,7 @@ func tmuxStatusCheck(session string, full bool, projectRoot string) (tmuxStatus,
 
 	currentStatusTime := parseStatuslineTime(capture)
 
-	agentType := detectCodexSession(session, capture)
+	agentType := detectAgentSession(session, capture)
 	if agentType == "codex" {
 		return codexStatusCheck(session, full, projectRoot, state.PollCount, state.HasEverBeenActive, paneStatus)
 	}
@@ -849,20 +854,20 @@ func tmuxStatusCheck(session string, full bool, projectRoot string) (tmuxStatus,
 	}
 
 	panePID, _ := tmuxDisplay(session, "#{pane_pid}")
-	claudeRunning := false
+	agentRunning := false
 	if strings.TrimSpace(panePID) != "" {
-		_, err := runCmd("pgrep", "-P", strings.TrimSpace(panePID), "-f", "claude")
+		_, err := runCmd("pgrep", "-P", strings.TrimSpace(panePID), "-f", agentProcessPattern(agentType))
 		if err == nil {
-			claudeRunning = true
+			agentRunning = true
 		}
 	}
 
 	activityDetected := regexp.MustCompile(`(?i)ctrl\+c to interrupt|Musing|Thinking|Working|Running|Loading|Beaming|Galloping|Razzmatazzing|Creating|⏺|✻|·`).MatchString(capture)
 
-	if activityDetected || claudeRunning {
+	if activityDetected || agentRunning {
 		activeTask := extractActiveTask(capture)
 		if activeTask == "" {
-			activeTask = "Claude working"
+			activeTask = agentDisplayName(agentType) + " working"
 		}
 
 		todosDone := countRune(capture, '☒')
@@ -1301,11 +1306,73 @@ func getAgentType() string {
 	return "claude"
 }
 
-func getAgentCLI(agent string) string {
-	if agent == "codex" {
-		return "codex exec"
+func getAgentCLI(agent string) (string, error) {
+	agent = normalizeAgentName(agent)
+	if cmd := customAgentCommand(agent); cmd != "" {
+		return cmd, nil
 	}
-	return "claude --dangerously-skip-permissions"
+	switch agent {
+	case "", "claude":
+		return "claude --dangerously-skip-permissions", nil
+	case "codex":
+		return "codex exec", nil
+	case "gemini":
+		return "gemini -p", nil
+	default:
+		return "", fmt.Errorf("unsupported agent %q; supported agents are claude, codex, gemini, or set STORY_AUTOMATOR_AGENT_%s_COMMAND", agent, envAgentName(agent))
+	}
+}
+
+func customAgentCommand(agent string) string {
+	if agent == "" {
+		return ""
+	}
+	keys := []string{
+		"STORY_AUTOMATOR_AGENT_" + envAgentName(agent) + "_COMMAND",
+		"AI_COMMAND_" + envAgentName(agent),
+	}
+	for _, key := range keys {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func normalizeAgentName(agent string) string {
+	return strings.ToLower(strings.TrimSpace(agent))
+}
+
+func envAgentName(agent string) string {
+	clean := regexp.MustCompile(`[^A-Za-z0-9]+`).ReplaceAllString(agent, "_")
+	clean = strings.Trim(clean, "_")
+	return strings.ToUpper(clean)
+}
+
+func agentProcessPattern(agent string) string {
+	agent = normalizeAgentName(agent)
+	if agent == "" {
+		return "claude"
+	}
+	if custom := os.Getenv("STORY_AUTOMATOR_AGENT_" + envAgentName(agent) + "_PROCESS"); strings.TrimSpace(custom) != "" {
+		return strings.TrimSpace(custom)
+	}
+	switch agent {
+	case "codex":
+		return "codex"
+	case "gemini":
+		return "gemini"
+	default:
+		return agent
+	}
+}
+
+func agentDisplayName(agent string) string {
+	agent = normalizeAgentName(agent)
+	if agent == "" {
+		return "Claude"
+	}
+	return strings.ToUpper(agent[:1]) + agent[1:]
 }
 
 func getSkillPrefix(agent string) string {
@@ -1315,15 +1382,30 @@ func getSkillPrefix(agent string) string {
 	return "/bmad-bmm-"
 }
 
-func detectCodexSession(session, capture string) string {
+func detectAgentSession(session, capture string) string {
 	envAgent, _ := tmuxShowEnvironment(session, "AI_AGENT")
-	if envAgent == "codex" {
-		return "codex"
+	if envAgent != "" {
+		return normalizeAgentName(envAgent)
 	}
 	if regexp.MustCompile(`(?i)OpenAI Codex|codex exec|gpt-[0-9]+-codex|tokens used|codex-cli`).MatchString(capture) {
 		return "codex"
 	}
+	if regexp.MustCompile(`(?i)Gemini|gemini -p|gemini-cli`).MatchString(capture) {
+		return "gemini"
+	}
 	return "claude"
+}
+
+func detectAgentFromProcessTree(procTree string) string {
+	lower := strings.ToLower(procTree)
+	switch {
+	case strings.Contains(lower, "codex"):
+		return "codex"
+	case strings.Contains(lower, "gemini"):
+		return "gemini"
+	default:
+		return "claude"
+	}
 }
 
 func estimateWait(task string, done, total int) int {
